@@ -1,0 +1,234 @@
+# ComparePlus 手动构建工作流
+#
+# 触发方式：GitHub 仓库 → Actions → 选中 "Build ComparePlus (manual)" → Run workflow
+# 每次触发同时构建 x64 与 Win32(x86) 两个 job，各上传一个 artifact：
+#   ComparePlus-x64 -> ComparePlus-x64-Release.zip (+ .sha256)
+#   ComparePlus-x86 -> ComparePlus-x86-Release.zip (+ .sha256)
+#
+# ZIP 内容（解压后直接放进 Notepad++ 的 plugins/ComparePlus 目录）：
+#   ComparePlus.dll
+#   libs/git2.dll
+#   libs/sqlite3.dll
+#   localization/*.json
+#   README.md、Help.md、license.txt、ReleaseNotes.txt
+#
+# 构建依据：
+#   - projects/2026/ComparePlus.sln 用 MSBuild 编译（与 appveyor.yml 一致），
+#     Release|Win32 / Release|x64 的输出目录为 Notepad++\plugins\ComparePlus\。
+#   - 该 vcxproj 固定 PlatformToolset=v145 (VS 2026)。GitHub 的 windows-latest /
+#     windows-2025 自 2026-06 起已指向 VS 2026 镜像；若改用 windows-2022 (VS 2022)，
+#     下面的自动探测会把工具集覆盖为 v143，无需改工程文件。
+#   - 随库 DLL 按架构取自 libs/x64 或 libs/x86，本地化文件取自 res/localization，
+#     不依赖 vcxproj 的 PostBuildEvent，保证包内文件来源可追溯。
+#   - action 主版本按 2026-12 的当前版本固定；较旧的 GHES / 自托管 runner
+#     可回退为 actions/checkout@v4 与 actions/upload-artifact@v4。
+
+name: Build ComparePlus (manual)
+
+# 仅手动触发：不绑定 push / pull_request / schedule
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: '编译配置（Release / Debug）'
+        required: true
+        default: 'Release'
+        type: choice
+        options: [Release, Debug]
+      toolset:
+        description: 'MSVC 工具集：auto 按 runner 上的 VS 版本自动选 v145(VS2026) 或 v143(VS2022)'
+        required: true
+        default: 'auto'
+        type: choice
+        options: [auto, v145, v143]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }} (${{ matrix.platform }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            platform: x64
+            pe_machine: '0x8664'
+          - arch: x86
+            platform: Win32
+            pe_machine: '0x14c'
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+      CONFIG: ${{ inputs.configuration }}
+      TOOLSET: ${{ inputs.toolset }}
+      PE_MACHINE: ${{ matrix.pe_machine }}
+      OUT_DIR: Notepad++\plugins\ComparePlus
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v6
+
+      - name: 检查构建与打包所需资源
+        run: |
+          $required = @(
+            "libs\$env:ARCH\git2.dll",
+            "libs\$env:ARCH\sqlite3.dll",
+            'projects\2026\ComparePlus.sln'
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "缺少构建或打包所需文件: $f" }
+          }
+          $json = @(Get-ChildItem -Path 'res\localization' -Filter '*.json' -File)
+          if ($json.Count -eq 0) { throw 'res\localization 下没有找到 JSON 本地化文件' }
+          Write-Host "架构资源目录: libs\$env:ARCH；本地化文件: $($json.Count) 个"
+
+      - name: 定位 MSBuild 并解析工具集
+        run: |
+          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "未找到 vswhere.exe: $vswhere" }
+
+          $vsPath = (& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1)
+          if (-not $vsPath) {
+            $vsPath = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1)
+          }
+          if (-not $vsPath) { throw '未找到带 MSBuild 的 Visual Studio 安装' }
+          $vsPath = ([string]$vsPath).Trim()
+
+          $msbuild = Join-Path $vsPath 'MSBuild\Current\Bin\MSBuild.exe'
+          if (-not (Test-Path $msbuild)) { throw "未找到 MSBuild.exe: $msbuild" }
+
+          $vsVer = [string](& $vswhere -latest -products '*' -property installationVersion | Select-Object -First 1)
+          $vsVer = $vsVer.Trim()
+          $toolset = $env:TOOLSET
+          if ($toolset -eq 'auto') {
+            $major = 0
+            if ($vsVer -match '^\d+') { $major = [int]$Matches[0] }
+            if ($major -ge 18) { $toolset = 'v145' } else { $toolset = 'v143' }
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "MSBUILD_EXE=$msbuild"
+          Add-Content -Path $env:GITHUB_ENV -Value "TOOLSET_RESOLVED=$toolset"
+          Write-Host "Visual Studio : $vsVer ($vsPath)"
+          Write-Host "MSBuild       : $msbuild"
+          Write-Host "PlatformToolset: $toolset"
+
+      - name: 编译 ComparePlus.dll
+        run: |
+          & $env:MSBUILD_EXE 'projects\2026\ComparePlus.sln' /nologo /m /verbosity:minimal "/p:Configuration=$env:CONFIG" "/p:Platform=$env:PLATFORM" "/p:PlatformToolset=$env:TOOLSET_RESOLVED"
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild 失败，退出码 $LASTEXITCODE" }
+          $dll = Join-Path $env:OUT_DIR 'ComparePlus.dll'
+          if (-not (Test-Path $dll)) { throw "构建结束但未找到产物: $dll" }
+          Get-Item $dll | Select-Object FullName, Length, LastWriteTime | Format-List
+
+      - name: 组装发布目录
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "ComparePlus-$env:ARCH-stage"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'libs'), (Join-Path $stage 'localization') | Out-Null
+
+          Copy-Item -Path (Join-Path $env:OUT_DIR 'ComparePlus.dll') -Destination $stage
+          Copy-Item -Path "libs\$env:ARCH\git2.dll"    -Destination (Join-Path $stage 'libs')
+          Copy-Item -Path "libs\$env:ARCH\sqlite3.dll" -Destination (Join-Path $stage 'libs')
+          Copy-Item -Path 'res\localization\*.json'    -Destination (Join-Path $stage 'localization')
+          Copy-Item -Path @('README.md', 'Help.md', 'license.txt', 'ReleaseNotes.txt') -Destination $stage
+
+          Add-Content -Path $env:GITHUB_ENV -Value "STAGE_DIR=$stage"
+          Write-Host "发布目录: $stage"
+          Get-ChildItem -Path $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1) }
+
+      - name: 校验 DLL 位数与打包清单
+        run: |
+          function Get-PeMachine([string]$Path) {
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 64 -or [System.Text.Encoding]::ASCII.GetString($bytes, 0, 2) -ne 'MZ') {
+              throw "不是有效 PE 文件: $Path"
+            }
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($pe + 6 -gt $bytes.Length -or $bytes[$pe] -ne 0x50 -or $bytes[$pe + 1] -ne 0x45) {
+              throw "PE 头无效: $Path"
+            }
+            return ('0x{0:x}' -f [BitConverter]::ToUInt16($bytes, $pe + 4))
+          }
+
+          $stage = $env:STAGE_DIR
+          $dlls = @(
+            (Join-Path $stage 'ComparePlus.dll'),
+            (Join-Path $stage 'libs\git2.dll'),
+            (Join-Path $stage 'libs\sqlite3.dll')
+          )
+          foreach ($dll in $dlls) {
+            if (-not (Test-Path $dll)) { throw "打包清单缺文件: $dll" }
+            $machine = Get-PeMachine $dll
+            Write-Host "$dll -> $machine"
+            if ($machine -ne $env:PE_MACHINE) {
+              throw "架构不匹配: $dll 为 $machine，期望 $env:PE_MACHINE"
+            }
+          }
+          $json = @(Get-ChildItem -Path (Join-Path $stage 'localization') -Filter '*.json' -File)
+          if ($json.Count -eq 0) { throw '打包清单中缺少 localization/*.json' }
+          Write-Host "本地化 JSON: $($json.Count) 个；三个 DLL 位数均为 $env:PE_MACHINE，校验通过"
+
+      - name: 打包 ZIP 并计算 SHA256
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $zipName = "ComparePlus-$env:ARCH-$env:CONFIG.zip"
+          $zip = Join-Path $env:GITHUB_WORKSPACE $zipName
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path (Join-Path $env:STAGE_DIR '*') -DestinationPath $zip -CompressionLevel Optimal
+
+          $verify = Join-Path $env:RUNNER_TEMP "ComparePlus-$env:ARCH-verify"
+          if (Test-Path $verify) { Remove-Item $verify -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $verify -Force
+          $must = @('ComparePlus.dll', 'libs\git2.dll', 'libs\sqlite3.dll', 'localization\english.json')
+          foreach ($m in $must) {
+            if (-not (Test-Path (Join-Path $verify $m))) { throw "ZIP 缺少必需文件: $m" }
+          }
+          $jsonCount = @(Get-ChildItem -Path (Join-Path $verify 'localization') -Filter '*.json' -File).Count
+          if ($jsonCount -eq 0) { throw 'ZIP 中没有 localization/*.json' }
+          $fileCount = @(Get-ChildItem -Path $verify -Recurse -File).Count
+
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+          $sumFile = "${zip}.sha256"
+          "$hash  $zipName" | Out-File -FilePath $sumFile -Encoding ascii
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### ComparePlus $env:ARCH / $env:CONFIG"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- ZIP: $zipName ($((Get-Item $zip).Length) bytes, $fileCount 个文件，其中本地化 JSON $jsonCount 个)"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- SHA256: $hash"
+          Write-Host "已生成 $zipName，SHA256 $hash"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: ComparePlus-${{ matrix.arch }}
+          path: |
+            ComparePlus-${{ matrix.arch }}-${{ inputs.configuration }}.zip
+            ComparePlus-${{ matrix.arch }}-${{ inputs.configuration }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 失败诊断信息
+        if: failure()
+        run: |
+          Write-Host '=== 构建失败诊断 ==='
+          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path $vswhere) {
+            Write-Host '--- Visual Studio 安装 ---'
+            & $vswhere -all -products '*' -property installationPath
+            & $vswhere -all -products '*' -property installationVersion
+          }
+          if ($env:TOOLSET_RESOLVED) { Write-Host "本次解析到的工具集: $env:TOOLSET_RESOLVED" }
+          Write-Host '--- 输出目录 ---'
+          Get-ChildItem -Path $env:OUT_DIR -ErrorAction SilentlyContinue | Select-Object Name, Length
